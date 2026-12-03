@@ -38,4 +38,4 @@ static const HhsRtHook hooks[] = {
     {0x833e3b10ULL, HHS_RT_ENTRY_REPLACE, (void *)det_833e3b10, &orig_833e3b10, "settled-close-fn"},
 };
 static const char *const host_symbols[] = {NULL};
-const HhsRtMod hhs_rt_mod = {"Always-On Rupee Counter", "1.2", "Current Only", hooks, 3, host_symbols, NULL};
+const HhsRtMod hhs_rt_mod = {"Always-On Rupee Counter", "1.3", "Current Only", hooks, 3, host_symbols, NULL};

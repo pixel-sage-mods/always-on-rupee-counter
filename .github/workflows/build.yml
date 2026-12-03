@@ -1,0 +1,158 @@
+# Builds Always-On Rupee Counter for Windows (DLL) and Linux (.so), load-tests the .so, packs the per-variant ZIPs, and on a tag
+# push publishes them as a release. Every action is pinned by commit SHA; every download is checked against a SHA-256.
+name: build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows DLLs
+    runs-on: windows-latest
+    env:
+      LLVM_MINGW_VERSION: '20261202'
+      LLVM_MINGW_ZIP: llvm-mingw-20261202-ucrt-x86_64.zip
+      LLVM_MINGW_SHA256: 89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download llvm-mingw (SHA-256 checked)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$env:LLVM_MINGW_ZIP"
+          $zip = Join-Path $env:RUNNER_TEMP $env:LLVM_MINGW_ZIP
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $got = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $env:LLVM_MINGW_SHA256) { throw "llvm-mingw SHA-256 mismatch: got $got" }
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'llvm-mingw')
+      - name: Build the DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvm = Join-Path $env:RUNNER_TEMP 'llvm-mingw/llvm-mingw-20261202-ucrt-x86_64'
+          ./hsml/runtime/build.ps1 -Target windows -LlvmMingw $llvm
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-dll
+          path: hsml/runtime/out/rupee/*/AlwaysOnRupee.dll
+          if-no-files-found: error
+
+  linux:
+    name: Linux .so and load test
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    env:
+      PWSH_SHA256: c89d9c682d2c403dfe726f3df948e359675235a5bd6fab535776de69729ca0cb
+    steps:
+      - name: Install build tools
+        run: |
+          set -eu
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gcc libc6-dev python3 binutils git ca-certificates libicu70 curl
+      - name: Install PowerShell 7.7.0 (SHA-256 checked)
+        run: |
+          set -eu
+          curl -fsSL -o /tmp/pwsh.tar.gz https://github.com/PowerShell/PowerShell/releases/download/v7.7.0/powershell-7.7.0-linux-x64.tar.gz
+          echo "$PWSH_SHA256  /tmp/pwsh.tar.gz" | sha256sum -c -
+          mkdir -p /opt/pwsh
+          tar -xzf /tmp/pwsh.tar.gz -C /opt/pwsh
+          chmod +x /opt/pwsh/pwsh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the .so files (glibc 2.35 limit is fatal)
+        run: /opt/pwsh/pwsh -NoProfile -File hsml/runtime/build.ps1 -Release
+      - name: Load test
+        run: /opt/pwsh/pwsh -NoProfile -File hsml/runtime/tests/run_load_test.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-so
+          path: hsml/runtime/out/rupee/*/AlwaysOnRupee.so
+          if-no-files-found: error
+
+  package:
+    name: Package
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    env:
+      PWSH_SHA256: c89d9c682d2c403dfe726f3df948e359675235a5bd6fab535776de69729ca0cb
+    steps:
+      - name: Install tools
+        run: |
+          set -eu
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates libicu70 curl
+      - name: Install PowerShell 7.7.0 (SHA-256 checked)
+        run: |
+          set -eu
+          curl -fsSL -o /tmp/pwsh.tar.gz https://github.com/PowerShell/PowerShell/releases/download/v7.7.0/powershell-7.7.0-linux-x64.tar.gz
+          echo "$PWSH_SHA256  /tmp/pwsh.tar.gz" | sha256sum -c -
+          mkdir -p /opt/pwsh
+          tar -xzf /tmp/pwsh.tar.gz -C /opt/pwsh
+          chmod +x /opt/pwsh/pwsh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # both legs' binaries go where build.ps1 puts them: hsml/runtime/out/rupee/<variant>/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-dll
+          path: hsml/runtime/out/rupee
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-so
+          path: hsml/runtime/out/rupee
+      - name: Check both binaries are present for every variant
+        run: |
+          set -eu
+          for v in current-only current-max; do
+            for f in AlwaysOnRupee.dll AlwaysOnRupee.so; do
+              test -s "hsml/runtime/out/rupee/$v/$f" || { echo "missing hsml/runtime/out/rupee/$v/$f"; exit 1; }
+            done
+          done
+      - name: Make the package ZIPs
+        run: |
+          set -eu
+          /opt/pwsh/pwsh -NoProfile -File hsml/runtime/tools/make-package.ps1 -Template rupee
+          ls -l hsml/runtime/dist
+          n=$(find hsml/runtime/dist -maxdepth 1 -name '*.zip' | wc -l)
+          test "$n" -ge 1 || { echo "no ZIPs written"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: hsml/runtime/dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: dist
+      - name: Create the release with every ZIP make-package.ps1 wrote
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          n=$(find dist -maxdepth 1 -name '*.zip' | wc -l)
+          test "$n" -ge 1 || { echo "no ZIPs to release"; exit 1; }
+          gh release create "$TAG" dist/*.zip --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes

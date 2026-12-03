@@ -14,10 +14,36 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+/* Linux: the few Windows names the suite's gameplay C uses (src/ is not changed, it still says LONG, Interlocked*,
+   SRWLOCK, _stricmp; build.ps1 gives it a windows.h that includes this file). The fixed-width types keep the
+   Windows ABI's sizes. */
+#include <limits.h>
+#include <pthread.h>
+#include <strings.h>
+typedef int32_t LONG;
+typedef int64_t LONG64;
+#define MAX_PATH PATH_MAX
+#define _stricmp strcasecmp
+static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG ex, LONG cmp) {
+    __atomic_compare_exchange_n(p, &cmp, ex, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return cmp;
+}
+static inline LONG64 InterlockedCompareExchange64(volatile LONG64 *p, LONG64 ex, LONG64 cmp) {
+    __atomic_compare_exchange_n(p, &cmp, ex, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return cmp;
+}
+static inline LONG InterlockedIncrement(volatile LONG *p) { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
+static inline LONG InterlockedExchange(volatile LONG *p, LONG v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+static inline LONG64 InterlockedExchange64(volatile LONG64 *p, LONG64 v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+typedef pthread_mutex_t SRWLOCK;
+#define SRWLOCK_INIT PTHREAD_MUTEX_INITIALIZER
+static inline void AcquireSRWLockExclusive(SRWLOCK *l) { pthread_mutex_lock(l); }
+static inline void ReleaseSRWLockExclusive(SRWLOCK *l) { pthread_mutex_unlock(l); }
+#endif
 
 typedef struct GuestContext {
     uint64_t x[32];

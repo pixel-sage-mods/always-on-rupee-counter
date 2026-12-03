@@ -40,6 +40,16 @@ const char *hhs_rt_game_dir(void);                /* <game>: the folder with rom
 const char *hhs_rt_mod_dir(void);                 /* <game>\mods\<folder>\hsml */
 uint64_t hhs_rt_host_sym(const char *name);       /* 0 when the exe has no such symbol */
 
+/* The facts the suite's mods share in one game process (hhs_rt.c: a named mapping on Windows, POSIX shared memory
+   HyruleHUDSuite-runtime-<pid> on Linux). Defined here so the Linux load test reads the block with the runtime's own layout. */
+typedef struct HhsRtShared {
+    LONG magic;
+    LONG rupee_present;
+#ifndef _WIN32
+    uint64_t start;   /* (the creating process's start time, see open_shared) */
+#endif
+} HhsRtShared;
+
 #ifdef HHS_RT_DIAG   /* (diagnostic builds only: rt_diag.c) */
 void hhs_rt_diag_site(Ctx *c, const char *id);
 void hhs_rt_diag_lookup(uint64_t addr, A64Fn got, uint64_t hsml_host);

@@ -18,6 +18,8 @@ Older files (archived on the page, MD5 from GameBanana):
 | v1.2d | Current & Max (Longshot) | `always-on_rupee_counter_v12_-_current_max_longshot_.zip` | `9df153b979fb7d98c3e67182ef3b478e` |
 | v1.2c | Current Only (Longshot) | `always-on_rupee_counter_v12_-_current_only_longshot_.zip` | `0bf8c5f00fa200bf634202c52df97fad` |
 
+Version 1.3 (not yet published): adds a native Linux `.so` beside the Windows DLL in each HSML package, built and packaged by CI (`.github/workflows/build.yml`); the table above lists the files once they are on GameBanana.
+
 Source correspondence and reproducibility: see `docs/SOURCE_STATUS.md`.
 
 ## GitHub preservation releases
