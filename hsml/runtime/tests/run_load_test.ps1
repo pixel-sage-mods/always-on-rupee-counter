@@ -34,6 +34,11 @@ try {
     & gcc @flags -fPIC -shared -fvisibility=hidden -DCALLSITE_MOD (Join-Path $rt 'tests/load_test.c') (Join-Path $rt 'hhs_rt.c') -o $cs
     if ($LASTEXITCODE) { throw "call-site stand-in build failed" }
     Run $exe @('--callsite', $cs)
+    # The pure kept-through-a-menu rules (host logic test, no mod .so needed)
+    $logic = Join-Path $work 'rupee_logic_test'
+    & gcc '-O1' '-std=gnu11' '-Wall' '-Werror' '-I' (Join-Path $rt '../src/mods/rupee/longshot/host') (Join-Path $rt 'tests/rupee_logic_test.c') -o $logic
+    if ($LASTEXITCODE) { throw "rupee logic test build failed" }
+    Run $logic @()
 } finally {
     if ((Test-Path -LiteralPath $work) -and $work.Contains('hhs-load-test-')) { Remove-Item -LiteralPath $work -Recurse -Force }
 }

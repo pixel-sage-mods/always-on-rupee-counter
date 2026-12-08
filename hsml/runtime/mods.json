@@ -4,7 +4,7 @@
         {
             "id": "rupee",
             "name": "Always-On Rupee Counter",
-            "version": "1.3",
+            "version": "1.4",
             "dll": "AlwaysOnRupee.dll",
             "so": "AlwaysOnRupee.so",
             "stub_all_sources": true,

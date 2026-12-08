@@ -1,6 +1,6 @@
 {
     "build":  "rupee",
-    "display_version":  "1.3",
+    "display_version":  "1.4",
     "license_statement":  [
                               "Always-On Rupee Counter (HSML edition) - Hyrule HUD Suite by PixelSage. Copyright (c) 2026 PixelSage.",
                               "",
@@ -20,7 +20,7 @@
                     "schema":  "hhs-package/1",
                     "id":  "pixelsage.always-on-rupee-counter",
                     "name":  "Always-On Rupee Counter",
-                    "version":  "1.3.0",
+                    "version":  "1.4.0",
                     "authors":  [
                                     "PixelSage"
                                 ],
@@ -98,6 +98,13 @@
                                                                               "level":  "gameplay",
                                                                               "date":  "2026-12-03",
                                                                               "note":  "User play test of the Linux .so on Triforce v0.9.1 built from source, with HSML 2.1.3\u0027s native Linux loader: counter shown during play and kept on screen after rupee pickups, stacked with HUD of Time\u0027s Linux .so (24 Hour)."
+                                                                          },
+                                                                          {
+                                                                              "platform":  "triforce",
+                                                                              "version":  "v0.9.3.1",
+                                                                              "level":  "gameplay",
+                                                                              "date":  "2026-12-08",
+                                                                              "note":  "Version 1.4, user play test of the Linux .so (Current \u0026 Max) on Triforce v0.9.3.1 with HSML 2.1.3\u0027s native Linux loader (hsml.log: 3 hooks). Loading a save: the first appearance slides in, as before. The pause menu and the L and R drawers, many times: the counter stayed in place and was shown again at once. Two loading screens, among them the desert to the fortress: no slide, the counter appears about 0.3 s after the clock. Rupees picked up: the game\u0027s own animation. Current Only not played (same code; its own build passes the load test)."
                                                                           }
                                                                       ]
                                                      }

@@ -20,6 +20,8 @@ Older files (archived on the page, MD5 from GameBanana):
 
 Version 1.3 (not yet published): adds a native Linux `.so` beside the Windows DLL in each HSML package, built and packaged by CI (`.github/workflows/build.yml`); the table above lists the files once they are on GameBanana.
 
+Version 1.4 (not yet published): in the HSML edition (Windows DLL and Linux `.so`), the counter stays in place after a menu, as HUD of Time's clock does, instead of sliding in again; after a loading screen it comes back whole, with no slide. Played on Linux.
+
 Source correspondence and reproducibility: see `docs/SOURCE_STATUS.md`.
 
 ## GitHub preservation releases
