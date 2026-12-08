@@ -18,10 +18,18 @@
    - The names handed to the game live in guest memory (hos_sys_alloc).
    - One lock for H1 and H2 (the hooks run on several ModuleSystemWorker threads); H2 on the thread that holds it skips it.
 
+   Back in place after a menu or loading screen (v1.4): when the HUD gate falls with our delivered counter, the counter is not closed
+   (the Out animation, then a new request after the debounce and the part's In slide): its pane is hidden and shown again the frame
+   the gate rises, as HUD of Time's clock does. A loading screen can take the NumDisplay screen with it: that is a quiet reset, not
+   a loss, and the counter is requested again at once on the gate's rise (no debounce: the logs show no gate flicker), its In slide
+   running behind the hidden pane until the part reaches Loop. The debounce stays for a first appearance, and a request after a
+   yield or a real loss. The game's own requests, events and the wallet-tier cycle are as before.
+
    HOS_HHS_RUPEE=0 (environment or longshot_env.txt) leaves the game as it is. Log: "[hhs:rupee] <event> <value>", the Lichii
    module's event names, and about once a second an "s" line. */
 #include "hhs.h"
 #include "hhs_rupee_config.h"   /* HHS_RUPEE_SHOW_MAX, HHS_RUPEE_VARIANT */
+#include "hhs_rupee_logic.h"    /* the kept-through-a-menu decisions */
 #include <stdio.h>
 #include <string.h>
 
@@ -33,10 +41,12 @@ enum {
     OPEN_SCREEN = 0x3BC7230,      /* (UI system, hash) */
     REQUEST = 0x340C510,          /* (1 Rupees, 1 ordinary, &icon name, show max, 0 not an event) */
     PART_CLOSE = 0x2CDEF0,        /* (part, 0): the Out animation */
+    SET_VISIBLE = 0x20AEA0,       /* (pane, visible) */
     SHOW_MAX = HHS_RUPEE_SHOW_MAX,   /* 0 Current Only, 1 Current & Max */
 };
 #define HASH_NUMDISPLAY 0x3E737418ULL   /* Murmur3("NumDisplay_00") */
 #define DEBOUNCE_NS 333000000LL         /* 20 frames at 60 fps */
+#define IN_BOUND_NS 1500000000LL         /* a return part still not in Loop this long after delivery is shown as it is */
 #define RETRY_NS 2000000000LL           /* 120 frames */
 #define BACKOFF_NS 30000000000LL        /* 1800 frames, after 5 losses */
 #define TARGET_X (-2782.0f)
@@ -55,6 +65,10 @@ static struct {
     uint64_t part;                       /* our delivered part controller */
     int tier;                            /* icon tier requested: 0 green, 1 blue, 2 red */
     uint32_t wallet_raw;
+    int hidden;                          /* our first pane is hidden (kept through a menu, or a return's In running) */
+    int back;                            /* the counter was ours before the gate fell and the screen went: the next request is a return */
+    int64_t in_since;                    /* delivery time of a return part (the bound on its hidden In) */
+    int in_hidden;                       /* the delivered part is a return's: its pane stays hidden until Loop */
     int applied;                         /* our pane offset is on, at applied_x */
     uint32_t applied_x;
     int64_t sample_ns;
@@ -136,22 +150,52 @@ static uint32_t pane_y(Ctx *c, uint64_t nd) {
     return pane ? hhs_u32(pane + 0x70) : 0xffffffffu;
 }
 
+/* show our first pane again if we hid it (nd may be 0: the screen is gone with its panes) */
+static void unhide(Ctx *c, uint64_t nd) {
+    if (!st.hidden) return;
+    const uint64_t pane = nd ? first_pane(c, nd) : 0;
+    if (pane) hhs_call(c, SET_VISIBLE, pane, 1);
+    st.hidden = 0;
+}
+
+/* hide our first pane (the part keeps running); 1 when it is hidden */
+static int hide_pane(Ctx *c, uint64_t nd) {
+    if (st.hidden) return 1;
+    const uint64_t pane = nd ? first_pane(c, nd) : 0;
+    if (!pane) return 0;
+    hhs_call(c, SET_VISIBLE, pane, 0);
+    st.hidden = 1;
+    return 1;
+}
+
 static void clear_owned(void) {
-    st.owned = st.req = st.moved = st.closing = st.defer_logged = 0;
+    st.owned = st.req = st.moved = st.closing = st.defer_logged = st.in_hidden = 0;
     st.stable_since = 0;
     st.part = 0;
 }
 
-static void lost(int64_t now) {
+static void lost(Ctx *c, uint64_t nd, int64_t now) {
+    unhide(c, nd);
     clear_owned();
+    st.back = 0;
     st.lost++;
     st.cooldown_until = now + (st.lost >= 5 ? BACKOFF_NS : RETRY_NS);   /* retry after ~2 s, back off after 5 losses */
     ev("lost n=", st.lost);
 }
 
+/* the screen or part went while our counter was kept (a loading screen): not a loss; the next request is a return */
+static void quiet_reset(Ctx *c, uint64_t nd, uint32_t ls) {
+    unhide(c, nd);
+    clear_owned();
+    st.back = 1;
+    ev("reset ls=", ls);
+}
+
 static void yield(Ctx *c, uint64_t nd, int game) {
+    unhide(c, nd);
     set_pane(c, nd, 0);
     clear_owned();
+    st.back = 0;
     ev("yield game=", (uint64_t)game);
 }
 
@@ -166,9 +210,9 @@ static float hearts_x(Ctx *c, uint64_t screens) {
 
 static void sample(Ctx *c, uint64_t sched, uint64_t screens, uint64_t nd, uint64_t part, uint32_t ls, int64_t now) {
     const uint64_t pane = first_pane(c, nd);
-    hos_log("[hhs:rupee] s st=%d%d%d%d cl=%d cd=%lld nd=%#llx ty=%x ls=%02x ss=%02x%02x q=%02x%02x%02x tier=%d wallet=%u "
+    hos_log("[hhs:rupee] s st=%d%d%d%d hd=%d cl=%d cd=%lld nd=%#llx ty=%x ls=%02x ss=%02x%02x q=%02x%02x%02x tier=%d wallet=%u "
             "pane=(%.0f,%.0f) shift=%.0f hearts_x=%.0f",
-            st.owned, st.req, st.moved, st.gate, st.closing,
+            st.owned, st.req, st.moved, st.gate, st.hidden, st.closing,
             (long long)(st.cooldown_until > now ? (st.cooldown_until - now) / 1000000 : 0), (unsigned long long)nd,
             part ? hhs_u32(part + 0xd0) : 0xffu, ls, nd ? hhs_u8(nd + 0x1a6) : 0, nd ? hhs_u8(nd + 0x1a5) : 0,
             hhs_u8(sched + 0x6e), hhs_u8(sched + 0x6c), hhs_u8(sched + 8), st.tier, st.wallet_raw,
@@ -205,18 +249,29 @@ static void rupee_tick(Ctx *c, uint64_t sched, int pre_game) {
         if (st.closing) {
             if (nd && ls != 0 && ls != 0xff) goto done;   /* Out animation still running */
             set_pane(c, nd, 0);   /* back to (0,0) if we moved it */
+            unhide(c, nd);        /* (a wallet close with the gate down ran hidden) */
             clear_owned();
             ev("closed ls=", ls);
             goto done;
         }
-        if (!nd) { lost(now); goto done; }
+        if (!nd) {
+            if (rupee_gone_quiet(st.owned, st.req, st.closing, gate, st.hidden)) quiet_reset(c, nd, ls);
+            else lost(c, nd, now);
+            goto done;
+        }
         if (st.req) {
             if (hhs_u8(sched + 8)) goto owned_gate;   /* our request still queued */
             st.req = 0;
             st.part = part;
             ev("deliv y=", pane_y(c, nd));   /* where a fresh counter starts */
+            if (st.in_hidden && !hide_pane(c, nd)) st.in_hidden = 0;   /* a return's In slide runs unseen */
+            st.in_since = now;
         }
-        if (!part) { lost(now); goto done; }
+        if (!part) {
+            if (rupee_gone_quiet(st.owned, st.req, st.closing, gate, st.hidden)) quiet_reset(c, nd, ls);
+            else lost(c, nd, now);
+            goto done;
+        }
         if (st.part != part || hhs_u32(part + 0xd0) != 1) { yield(c, nd, game); goto done; }   /* slot shows another type */
         /* v1.0: a wallet upgrade needs the game's close / out cycle before a request with the new icon */
         if (wallet_tier(c, &raw) != st.tier) {
@@ -225,11 +280,40 @@ static void rupee_tick(Ctx *c, uint64_t sched, int pre_game) {
             goto hide;
         }
     owned_gate:
-        if (!gate) goto hide;
-        if (st.req) goto done;   /* wait for delivery before moving */
-        if (set_pane(c, nd, 1)) st.moved = 1, ev("moved ls=", ls);   /* no-op unless the pane is off target */
+        if (rupee_in_hidden_expired(st.in_hidden && !st.req, gate, st.in_since, now, ls, IN_BOUND_NS)) {
+            unhide(c, nd);   /* stuck: show it as it is, like a counter delivered the old way */
+            ev("in-timeout ls=", ls);
+            st.in_hidden = 0;
+        }
+        switch (rupee_gate_act(st.req, gate, st.hidden, (st.in_hidden && ls == 0) ? RUPEE_LS_IN : ls)) {   /* (a just-delivered return may still read 0) */
+        case RUPEE_GATE_DROP:   /* request not delivered yet: let it go (a return stays a return) */
+            st.back = st.in_hidden;
+            clear_owned(); ev("drop ls=", ls); goto done;
+        case RUPEE_GATE_HIDE:   /* keep the delivered counter, hidden, until the HUD is back */
+            ev("keep ls=", ls);
+            if (hide_pane(c, nd)) goto done;
+            goto hide;   /* (no pane to hide: close it as before) */
+        case RUPEE_GATE_SHOW: {
+            unhide(c, nd);
+            ev("show ls=", ls);
+            st.in_hidden = 0;
+            break;
+        }
+        case RUPEE_GATE_RETURN:   /* the kept part is not open any more: give it up (the pane stays hidden until it is closed) */
+            clear_owned();
+            st.back = 1;
+            ev("return ls=", ls);
+            goto done;
+        default: break;
+        }
+        if (st.req) goto done;   /* waiting for delivery before moving */
+        if (set_pane(c, nd, 1)) {   /* no-op unless the pane is off target */
+            st.moved = 1, ev("moved ls=", ls);
+        }
         goto done;
     hide:
+        if (rupee_close_shows_pane(gate)) unhide(c, nd);   /* the wallet cycle's Out animation shows as before */
+        else hide_pane(c, nd);                              /* the menu is up: close it unseen, shown again once closed */
         if (st.req) { clear_owned(); ev("drop ls=", ls); goto done; }   /* request not delivered yet: let it go */
         hhs_call(c, PART_CLOSE, part, 0);   /* native part close (Out animation) */
         hhs_store8(part + 0x160, 0);        /* as the native settled close does */
@@ -240,10 +324,11 @@ static void rupee_tick(Ctx *c, uint64_t sched, int pre_game) {
     }
 
     /* not owned: open when gameplay has been stable */
+    if (rupee_unhide_now(ls, game)) unhide(c, nd);   /* (safety: a pane we hid is never left hidden once we do not own the counter) */
     if (nd && set_pane(c, nd, 0)) ev("native ls=", ls);   /* anything we do not own shows natively */
     if (!gate) { st.stable_since = 0; goto done; }
     if (!st.stable_since) st.stable_since = now;
-    if (now - st.stable_since < DEBOUNCE_NS) goto done;
+    if (now - st.stable_since < rupee_wait_ns(st.back, DEBOUNCE_NS)) goto done;
     if (now < st.cooldown_until || game || hhs_u8(sched + 8)) goto done;
     if (ls != 0 && ls != 0xff) goto done;   /* slot busy with something else */
     if (!nd) {
@@ -251,7 +336,10 @@ static void rupee_tick(Ctx *c, uint64_t sched, int pre_game) {
         if (!ui) goto done;
         const uint64_t r = hhs_call(c, OPEN_SCREEN, ui, HASH_NUMDISPLAY);
         ev("open ", r);
-        if (!r) { st.owned = 1; lost(now); goto done; }   /* counted like a lost counter */
+        if (!r) {
+            if (rupee_open_retry(st.back)) { st.back = 0; goto done; }   /* a return too early: the debounce, then again */
+            st.owned = 1; lost(c, nd, now); goto done;   /* counted like a lost counter */
+        }
     }
     st.tier = wallet_tier(c, &raw);
     st.wallet_raw = raw;
@@ -259,6 +347,8 @@ static void rupee_tick(Ctx *c, uint64_t sched, int pre_game) {
     hhs_call5(c, REQUEST, 1, 1, g_icon_slot, SHOW_MAX, 0);
     st.owned = st.req = 1;
     st.moved = st.closing = st.defer_logged = 0;
+    st.in_hidden = rupee_hide_in(st.back);   /* a return: its In slide runs behind the hidden pane */
+    st.back = 0;
     ev("request ", nd);
     ev("wallet max=", raw);
 
@@ -299,7 +389,7 @@ int hhs_rupee_defer_close(Ctx *c) {
     const int take = !in_tick;
     if (take) AcquireSRWLockExclusive(&lock);
     int defer = 0;
-    if (hhs_u32(part + 0xd0) == 1 && st.owned && !st.req && !st.closing && st.gate && st.part == part) {
+    if (rupee_defer_close(hhs_u32(part + 0xd0) == 1, st.owned, st.req, st.closing, st.gate, st.hidden, st.part == part)) {
         defer = 1;
         if (!st.defer_logged) st.defer_logged = 1, ev(take ? "defer " : "defer (in H1) ", part);
     }

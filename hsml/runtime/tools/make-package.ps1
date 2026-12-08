@@ -1,7 +1,8 @@
-# Makes the user-facing HSML package ZIPs from packages\<name>.json and the DLLs build.ps1 made. Development tool.
+# Makes the user-facing HSML package ZIPs from packages/<name>.json and the binaries build.ps1 made (the Windows DLL, the
+# Linux .so, or both, per variant). Runs under PowerShell 7 on Linux and Windows. Development tool.
 #
 # One ZIP per variant, holding only what installs and runs, laid out exactly as it sits in the game's mods folder:
-#     <folder>/hsml/<dll>            the runtime DLL
+#     <folder>/hsml/<dll>, <so>      the runtime binaries present in the variant's output folder (DLL, .so, or both)
 #     <folder>/hhs-package.json      small manifest the Manager validates (ids, platforms, requirements, SHA-256s)
 #     <folder>/NOTICES.txt           license statement, credits and the third-party notices the DLL needs
 #     <folder>/LICENSE.txt           only for packages whose license text must travel with the binary (GPL)
@@ -15,13 +16,13 @@ $src = Join-Path (Split-Path -Parent $rt) 'src'
 if (-not $OutDir) { $OutDir = Join-Path $(if ($Config) { Split-Path -Parent (Resolve-Path -LiteralPath $Config).Path } else { $rt }) 'dist' }
 $cfgDir = if ($Config) { Split-Path -Parent (Resolve-Path -LiteralPath $Config).Path } else { $rt }
 $outBase = if ($OutRoot) { $OutRoot } elseif ($Config) { $cfgDir } else { $rt }
-$tpl = Get-Content -Raw -LiteralPath (Join-Path $cfgDir "packages\$Template.json") | ConvertFrom-Json
+$tpl = Get-Content -Raw -LiteralPath (Join-Path $cfgDir "packages/$Template.json") | ConvertFrom-Json
 $cfg = @((Get-Content -Raw -LiteralPath (Join-Path $cfgDir 'mods.json') | ConvertFrom-Json).mods | Where-Object id -eq $tpl.build)[0]
 if (-not $cfg) { throw "mods.json has no build $($tpl.build)" }
 function Resolve-Rel([string]$p) {
-    if ($p.StartsWith('src:')) { return Join-Path $src ($p.Substring(4) -replace '/', '\') }
-    if ($p.StartsWith('rt:')) { return Join-Path $rt ($p.Substring(3) -replace '/', '\') }
-    if ($p.StartsWith('cfg:')) { return Join-Path $cfgDir ($p.Substring(4) -replace '/', '\') }
+    if ($p.StartsWith('src:')) { return Join-Path $src ($p.Substring(4) -replace '\\', '/') }
+    if ($p.StartsWith('rt:')) { return Join-Path $rt ($p.Substring(3) -replace '\\', '/') }
+    if ($p.StartsWith('cfg:')) { return Join-Path $cfgDir ($p.Substring(4) -replace '\\', '/') }
     throw "bad path $p"
 }
 function Sha([string]$f) { return (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant() }
@@ -35,7 +36,7 @@ function Write-Zip([string]$stage, [string]$zip) {
     try {
         $za = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Create)
         try {
-            foreach ($f in @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName)) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force | Sort-Object FullName)) {
                 $e = $za.CreateEntry($f.FullName.Substring($stage.Length + 1).Replace('\', '/'), [IO.Compression.CompressionLevel]::Optimal)
                 $e.LastWriteTime = [DateTimeOffset]::new(2026, 11, 21, 0, 0, 0, [TimeSpan]::Zero)
                 $in = [IO.File]::OpenRead($f.FullName); $out = $e.Open()
@@ -77,7 +78,7 @@ try {
     $callSites = @($callSites | Sort-Object { $_.caller + $_.callee } -Unique)
     $hostSyms = @('a64_lookup', 'hos_sys_alloc', 'hos_log', 'hos_now_ns', 'hos_mark_written', 'hos_present_count') + @($cfg.host_symbols | Where-Object { $_ })
 
-    # ---- the separate source archive (GPL packages): the corresponding source of every variant's DLL ----------------
+    # ---- the separate source archive (GPL packages): the corresponding source of every variant's binaries ----------------
     $sourceRef = $null
     if ($tpl.source_archive) {
         $srcName = "{0} v{1} (HSML) - Source" -f $m.name, $dv
@@ -85,25 +86,30 @@ try {
         $copy = @($cfg.sources) + @($cfg.sites) + @($cfg.include) + @($cfg.variants | ForEach-Object include)
         $copy += @('rt:hhs_rt.c', 'rt:include', 'rt:build.ps1', 'rt:mods.json', 'rt:tools/gen_sites.py', 'rt:tools/make-package.ps1', "rt:packages/$Template.json", 'rt:third_party/hsml')
         if ($cfg.zstd) { $copy += 'rt:third_party/zstd' }
+        # the Linux build's pieces (when this repo has them): the SHA-256 for the .so, the glibc checker, the load test
+        foreach ($x in @('sha256_linux.c', 'tools/check_glibc.ps1', 'tests')) { if (Test-Path -LiteralPath (Join-Path $rt $x)) { $copy += "rt:$x" } }
         $copy += @($tpl.source_extra | Where-Object { $_ })
         foreach ($p in ($copy | Where-Object { $_ } | Sort-Object -Unique)) {
             $from = Resolve-Rel $p
-            $sub = if ($p.StartsWith('src:')) { 'native\src\' + ($p.Substring(4) -replace '/', '\') } else { 'native\runtime\' + ($p.Substring(3) -replace '/', '\') }
+            $sub = if ($p.StartsWith('src:')) { 'native/src/' + $p.Substring(4) } else { 'native/runtime/' + $p.Substring(3) }
             $to = Join-Path $srcDir $sub
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
             if (Test-Path -LiteralPath $from -PathType Container) { Copy-Item -LiteralPath $from -Destination $to -Recurse -Force } else { Copy-Item -LiteralPath $from -Destination $to -Force }
         }
         foreach ($g in @(Get-ChildItem -LiteralPath (Join-Path $rt 'gen') -Filter "$($cfg.id)_*_sites.c")) {
-            $to = Join-Path $srcDir 'native\runtime\gen'; New-Item -ItemType Directory -Force -Path $to | Out-Null; Copy-Item -LiteralPath $g.FullName -Destination $to
+            $to = Join-Path $srcDir 'native/runtime/gen'; New-Item -ItemType Directory -Force -Path $to | Out-Null; Copy-Item -LiteralPath $g.FullName -Destination $to
         }
+        # the repository's CI workflows, beside the hsml folder (when present)
+        $wf = Join-Path (Split-Path -Parent (Split-Path -Parent $rt)) '.github'
+        if (Test-Path -LiteralPath $wf -PathType Container) { Copy-Item -LiteralPath $wf -Destination (Join-Path $srcDir '.github') -Recurse -Force }
         Get-ChildItem -LiteralPath $srcDir -Recurse -Filter '__pycache__' -Directory | Remove-Item -Recurse -Force
         if ($tpl.license_file) { Copy-Item -LiteralPath (Resolve-Rel $tpl.license_file) -Destination (Join-Path $srcDir 'LICENSE.txt') }
         [IO.File]::WriteAllText((Join-Path $srcDir 'README.txt'), (@(
             "$($m.name) $dv (HSML edition) - corresponding source",
             '',
-            "This is the complete source of the DLLs in the $($m.name) v$dv (HSML) ZIPs ($(@($variants | ForEach-Object label) -join ', ')).",
-            'Build: native\runtime\build.ps1 (llvm-mingw clang, Python for tools\gen_sites.py); the variant is chosen by its',
-            'include folder in native\runtime\mods.json. See LICENSE.txt and the notices in each file.') + @($tpl.source_readme | Where-Object { $_ }) -join "`r`n") + "`r`n", $utf8)
+            "This is the complete source of the binaries (DLL and .so) in the $($m.name) v$dv (HSML) ZIPs ($(@($variants | ForEach-Object label) -join ', ')).",
+            'Build: native/runtime/build.ps1 with PowerShell 7 (-Target windows: llvm-mingw clang; -Target linux: gcc; Python for',
+            'tools/gen_sites.py); the variant is chosen by its include folder in native/runtime/mods.json. See LICENSE.txt and the notices in each file.') + @($tpl.source_readme | Where-Object { $_ }) -join "`r`n") + "`r`n", $utf8)
         $srcZip = Join-Path $OutDir "$srcName.zip"
         Write-Zip $srcStage $srcZip
         $sourceRef = [ordered]@{ archive = "$srcName.zip"; sha256 = (Sha $srcZip); note = 'Published next to this package''s download.' }
@@ -112,11 +118,14 @@ try {
 
     # ---- one install ZIP per variant ----------------------------------------------------------------------------------
     foreach ($v in $variants) {
-        $dll = Join-Path $outBase ("out\{0}\{1}\{2}" -f $cfg.id, $v.id, $cfg.dll)
-        if (-not (Test-Path -LiteralPath $dll)) { throw "not built: $dll (run build.ps1)" }
+        # every binary present in the variant's output folder goes in: the Windows DLL, the Linux .so, or both
+        $vout = Join-Path $outBase ("out/{0}/{1}" -f $cfg.id, $v.id)
+        $names = @(@($cfg.dll, $cfg.so) | Where-Object { $_ })
+        $present = @($names | Where-Object { Test-Path -LiteralPath (Join-Path $vout $_) })
+        if (-not $present.Count) { throw "not built: none of $($names -join ', ') in $vout (run build.ps1)" }
         $stage = Join-Path $work ("pkg-" + $v.id); $dir = Join-Path $stage $folder
         New-Item -ItemType Directory -Force -Path (Join-Path $dir 'hsml') | Out-Null
-        Copy-Item -LiteralPath $dll -Destination (Join-Path $dir "hsml\$($cfg.dll)")
+        foreach ($b in $present) { Copy-Item -LiteralPath (Join-Path $vout $b) -Destination (Join-Path $dir "hsml/$b") }
         # the edition's RomFS files (mods.json variant "romfs"), installed as <folder>\romfs\ for the port's own loader
         $cv = @($cfg.variants | Where-Object id -eq $v.id)[0]
         $romfs = @()
@@ -133,7 +142,7 @@ try {
         $edition = if ($variants.Count -gt 1) { if ($tpl.edition_format) { [string]$tpl.edition_format -f $v.label } else { " - $($v.label)" } } else { '' }
         $n = @("$($m.name) $dv$edition (HSML edition)", ('=' * 72), '') + @($tpl.license_statement) + @('')
         if ($sourceRef) {
-            $n += @('Source: the complete corresponding source of this DLL is the separate archive', "    $($sourceRef.archive)  (SHA-256 $($sourceRef.sha256))",
+            $n += @('Source: the complete corresponding source of these binaries is the separate archive', "    $($sourceRef.archive)  (SHA-256 $($sourceRef.sha256))",
                     'published next to this download' + $(if ($sourceRef.url) { " at $($sourceRef.url)" } else { '' }) + '.', '')
         }
         $n += @('Credits') + @($m.credits | ForEach-Object { "  - $($_.name): $($_.role)" }) + @('')
@@ -151,13 +160,22 @@ try {
         if ($man.compatibility) { $man.compatibility = [ordered]@{ verified = @($v.verified | Where-Object { $_ }); notes = [string]$m.compatibility.notes } }
         $man.third_party = @($tpl.third_party | ForEach-Object { [ordered]@{ name = $_.name; license = $_.license; files = @('NOTICES.txt') } })
         if ($sourceRef) { $man.source = $sourceRef }
-        $rel = "hsml/$($cfg.dll)"
+        $requires = $(if ($callSites.Count) { [ordered]@{ guest_functions = $guest; hookable = $hookable; host_symbols = $hostSyms; call_sites = $callSites } } else { [ordered]@{ guest_functions = $guest; hookable = $hookable; host_symbols = $hostSyms } })
+        # one build entry per binary present: the DLL as before, the .so beside it (same requirements: same hooks and symbols)
+        $builds = @()
+        foreach ($b in $present) {
+            $rel = "hsml/$b"
+            $isSo = ($b -eq $cfg.so)
+            $builds += [ordered]@{ id = $(if ($isSo) { 'x64-linux' } else { 'x64' })
+                                   platforms = @(if ($isSo) { 'triforce' } else { $m.runtime.platforms })
+                                   platforms_untested = @(if ($isSo) { if (@($v.verified | Where-Object { $_ -and $_.platform -eq 'triforce' }).Count) { } else { 'triforce' } } else { $m.runtime.platforms_untested | Where-Object { $_ } })
+                                   files = @(@([ordered]@{ from = $rel; to = $rel; sha256 = (Sha (Join-Path $dir $rel)) }) + $romfs)
+                                   requires = $requires }
+        }
         $man.runtime = [ordered]@{
             loader = $m.runtime.loader; hsml_api = $m.runtime.hsml_api; hsml_min = $m.runtime.hsml_min; folder = $folder
             variant = [ordered]@{ id = $v.id; label = $v.label }
-            builds = @([ordered]@{ id = 'x64'; platforms = @($m.runtime.platforms); platforms_untested = @($m.runtime.platforms_untested | Where-Object { $_ })
-                                  files = @(@([ordered]@{ from = $rel; to = $rel; sha256 = (Sha (Join-Path $dir "hsml\$($cfg.dll)")) }) + $romfs)
-                                  requires = $(if ($callSites.Count) { [ordered]@{ guest_functions = $guest; hookable = $hookable; host_symbols = $hostSyms; call_sites = $callSites } } else { [ordered]@{ guest_functions = $guest; hookable = $hookable; host_symbols = $hostSyms } }) })
+            builds = $builds
         }
         [IO.File]::WriteAllText((Join-Path $dir 'hhs-package.json'), ($man | ConvertTo-Json -Depth 20), $utf8)
         Write-Zip $stage (Join-Path $OutDir ("{0} v{1}{2} (HSML).zip" -f $m.name, $dv, $edition))

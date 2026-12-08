@@ -2,6 +2,7 @@
 
 - **PixelSage** — design, testing, releases. Community testers confirmed the wallet colours.
 - Development assistance: Claude (Anthropic) — listed as contributor on GameBanana; Codex (OpenAI) — original counter module; the v1.0 wallet-colour build pipeline was prepared with AI assistance outside this workspace.
+- **ostapvelgan** — Linux port (native `.so` build, CI)
 
 ## Third-party components and references
 - **HSML** runtime mod loader by **Clausioporosis** (copyright notice "Copyright (c) 2026 ClaudioSchmidt"), MIT —

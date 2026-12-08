@@ -8,6 +8,19 @@
 #include "../third_party/hsml/hsml.h"
 #include <stdarg.h>
 #include <stdio.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define HHS_EXPORT __attribute__((visibility("default")))   /* (the build hides everything else: -fvisibility=hidden) */
+#else
+#define HHS_EXPORT __declspec(dllexport)
+#endif
 
 uint64_t hhs_rt_space_end = 0x8000000000ULL;   /* (the port's HOS_SPACE_END on Windows builds) */
 volatile LONG64 *hhs_rt_present_count_ptr;
@@ -68,10 +81,61 @@ float hos_wide_ui_side_shift(void) {
 float hos_wide_ui_vertical_shift(void) { return ui_ey ? *ui_ey : 0.0f; }
 
 /* ---- facts shared between the suite's mods in this game process ----------------------------------------------------- */
-typedef struct Shared { LONG magic; LONG rupee_present; } Shared;
+typedef HhsRtShared Shared;   /* (include/hhs_rt.h) */
 static Shared *shared;
 static Shared local_shared;
 volatile LONG *hhs_rt_shared_rupee_present(void) { return &(shared ? shared : &local_shared)->rupee_present; }
+#ifndef _WIN32
+/* POSIX shared memory named by process id (the Windows named mapping's counterpart): HyruleHUDSuite-runtime-<pid>, 4096
+   bytes, mode 0600, kept for the process's life (the game ends through _exit: no handler would unlink it). Opening it first
+   removes the objects of that name whose process is gone, so /dev/shm does not fill up. `start` is this process's start
+   time: an object left by an earlier process that had the same pid is reset, not trusted. */
+#define SHM_PREFIX "HyruleHUDSuite-runtime-"
+static uint64_t process_start(void) {
+    char buf[1024];
+    FILE *f = fopen("/proc/self/stat", "r");
+    size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+    if (f) fclose(f);
+    buf[n] = 0;
+    const char *p = strrchr(buf, ')');   /* (the command name may hold spaces: field 22 counts from after its ')') */
+    for (int field = 3; p && field < 23; field++) p = strchr(p + 1, ' ');
+    return p ? strtoull(p + 1, NULL, 10) : 0;
+}
+static void sweep_shared(void) {
+    DIR *d = opendir("/dev/shm");
+    const size_t pl = strlen(SHM_PREFIX);
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+        if (strncmp(e->d_name, SHM_PREFIX, pl)) continue;
+        char *end;
+        const unsigned long pid = strtoul(e->d_name + pl, &end, 10);
+        if (end == e->d_name + pl || *end || pid == 0 || pid == (unsigned long)getpid()) continue;
+        if (kill((pid_t)pid, 0) == -1 && errno == ESRCH) {
+            char name[300];
+            snprintf(name, sizeof name, "/%s", e->d_name);
+            shm_unlink(name);
+        }
+    }
+    if (d) closedir(d);
+}
+static void open_shared(void) {
+    char name[64];
+    sweep_shared();
+    snprintf(name, sizeof name, "/" SHM_PREFIX "%lu", (unsigned long)getpid());
+    const int fd = shm_open(name, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) return;   /* (no shared block: this mod counts alone, as a local one) */
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_uid == geteuid() && (st.st_size == 4096 || ftruncate(fd, 4096) == 0))
+        shared = (Shared *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);   /* (kept for the process's life) */
+    close(fd);
+    if (shared == (Shared *)MAP_FAILED) shared = NULL;
+    if (!shared) return;
+    const uint64_t me = process_start();
+    uint64_t was = __atomic_load_n(&shared->start, __ATOMIC_SEQ_CST);
+    if (was != me && __atomic_compare_exchange_n(&shared->start, &was, me, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        __atomic_store_n(&shared->rupee_present, 0, __ATOMIC_SEQ_CST);   /* (left by an earlier process with this pid) */
+    InterlockedCompareExchange(&shared->magic, 0x53484855, 0);
+}
+#else
 static void open_shared(void) {
     char name[64];
     snprintf(name, sizeof name, "Local\\HyruleHUDSuite-runtime-%lu", (unsigned long)GetCurrentProcessId());
@@ -80,6 +144,9 @@ static void open_shared(void) {
     if (shared) InterlockedCompareExchange(&shared->magic, 0x53484855, 0);
 }
 
+#endif
+
+#ifdef _WIN32
 /* ---- call-site patches (HHS_RT_CALLSITES) ------------------------------------------------------------------------------
    For a callee whose prologue HSML cannot move. The calls are found in the caller's own code extent (.pdata, which must
    start at the caller's symbol): every E8 rel32 whose target is the callee. Only an exact count patches anything; each
@@ -168,6 +235,7 @@ static int patch_calls(const HhsRtHook *h, const CallPatch *cp) {
     }
     return 1;
 }
+#endif   /* (HHS_RT_CALLSITES is not ported to Linux: HsmlInit refuses it) */
 
 /* ---- start ---------------------------------------------------------------------------------------------------------- */
 static uint64_t need(const char *name, int *missing) {
@@ -176,7 +244,7 @@ static uint64_t need(const char *name, int *missing) {
     return a;
 }
 
-__declspec(dllexport) int HsmlInit(const HsmlApi *a, const char *dir) {
+HHS_EXPORT int HsmlInit(const HsmlApi *a, const char *dir) {
     if (!a || a->version < 1 || a->size < offsetof(HsmlApi, HookHost) + sizeof(void *)) return 0;
     api = a;
     const HhsRtMod *m = &hhs_rt_mod;
@@ -196,6 +264,14 @@ __declspec(dllexport) int HsmlInit(const HsmlApi *a, const char *dir) {
     hhs_rt_present_count_ptr = (volatile LONG64 *)need("hos_present_count", &missing);
     for (const char *const *s = m->host_symbols; s && *s; s++) need(*s, &missing);
     if (missing) return 0;
+#ifndef _WIN32
+    for (int i = 0; i < m->nhooks; i++)   /* (before anything is shared or written) */
+        if (m->hooks[i].kind == HHS_RT_CALLSITES) {
+            hhs_rt_log("not started: f_%llx (%s) needs call-site patching, which is not supported on Linux yet",
+                       (unsigned long long)m->hooks[i].guest, m->hooks[i].sites);
+            return 0;
+        }
+#endif
     ui_ex = (volatile float *)a->HostSym("ui_ex");
     ui_ey = (volatile float *)a->HostSym("ui_ey");
     if (!ui_ex) wide_hud_out = (float (*)(void))a->HostSym("hos_wide_hud_out");
@@ -206,16 +282,20 @@ __declspec(dllexport) int HsmlInit(const HsmlApi *a, const char *dir) {
                        m->hooks[i].sites);
             return 0;
         }
+#ifdef _WIN32
     static CallPatch cps[16];
     for (int i = 0; i < m->nhooks; i++)   /* (every call-site check before anything is written) */
         if (m->hooks[i].kind == HHS_RT_CALLSITES && (i >= 16 || !find_calls(&m->hooks[i], &cps[i]))) return 0;
+#endif
     if (m->prepare && !m->prepare()) return 0;
     for (int i = 0; i < m->nhooks; i++) {
+#ifdef _WIN32
         if (m->hooks[i].kind == HHS_RT_CALLSITES) {
             *m->hooks[i].orig = (A64Fn)a->HostOf(m->hooks[i].callee);
             if (!patch_calls(&m->hooks[i], &cps[i])) return 0;
             continue;
         }
+#endif
         void *go = a->Hook(m->name, m->hooks[i].guest, m->hooks[i].detour);
         if (!go) {   /* (HSML logged why; the hooks already in place pass everything on from now on) */
             hhs_rt_log("not started: HSML could not hook f_%llx (%s); the mod stays off",
